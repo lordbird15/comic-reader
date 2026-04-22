@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Comic Reader</title>
+  <style>
+    body {
+      margin: 0;
+      background: black;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      height: 100vh;
+      overflow-y: auto;
+    }
+    canvas {
+      cursor: pointer;
+      margin-top: 10px;
+    }
+    #pageInfo {
+      position: fixed;
+      bottom: 10px;
+      right: 15px;
+      color: white;
+      background: rgba(0,0,0,0.6);
+      padding: 6px 12px;
+      font-family: sans-serif;
+      border-radius: 6px;
+      font-size: 14px;
+    }
+  </style>
+</head>
+<body>
+
+<input type="file" id="fileInput" accept="application/pdf">
+<canvas id="pdf"></canvas>
+<div id="pageInfo">No file loaded</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script>
+let pdfDoc = null;
+let pageNum = 1;
+let scale = 1.5;
+
+const cache = new Map();
+
+const canvas = document.getElementById('pdf');
+const ctx = canvas.getContext('2d');
+const pageInfo = document.getElementById('pageInfo');
+
+document.getElementById('fileInput').addEventListener('change', function(e) {
+  const file = e.target.files[0];
+  if (!file) return;
+
+  const reader = new FileReader();
+  reader.onload = function() {
+    const typedarray = new Uint8Array(this.result);
+
+    pdfjsLib.getDocument(typedarray).promise.then(pdf => {
+      pdfDoc = pdf;
+      pageNum = 1;
+      cache.clear();
+      renderPage(pageNum);
+      preloadPages(pageNum);
+    });
+  };
+  reader.readAsArrayBuffer(file);
+});
+
+function updatePageInfo() {
+  if (!pdfDoc) return;
+  pageInfo.textContent = `Page ${pageNum} / ${pdfDoc.numPages}`;
+}
+
+// 🔥 CACHE LIMITER
+function trimCache() {
+  const allowed = new Set();
+
+  allowed.add(pageNum); // current
+
+  if (pageNum - 1 >= 1) {
+    allowed.add(pageNum - 1); // previous
+  }
+
+  for (let i = 1; i <= 5; i++) {
+    if (pageNum + i <= pdfDoc.numPages) {
+      allowed.add(pageNum + i); // next pages
+    }
+  }
+
+  for (const key of cache.keys()) {
+    if (!allowed.has(key)) {
+      cache.delete(key);
+    }
+  }
+}
+
+// 🔥 smart viewport (only double pages affected)
+function getViewport(page) {
+  const baseViewport = page.getViewport({ scale: 1 });
+
+  const isDoublePage = baseViewport.width > baseViewport.height * 1.3;
+
+  if (!isDoublePage) {
+    return page.getViewport({ scale });
+  }
+
+  const containerWidth = window.innerWidth;
+  const containerHeight = window.innerHeight;
+
+  const scaleX = containerWidth / baseViewport.width;
+  const scaleY = containerHeight / baseViewport.height;
+
+  const fittedScale = Math.min(scaleX, scaleY);
+
+  return page.getViewport({ scale: fittedScale });
+}
+
+// 🔥 smooth scroll to top
+function scrollToTopSmooth() {
+  window.scrollTo({
+    top: 0,
+    behavior: 'smooth'
+  });
+}
+
+function renderPage(num) {
+  if (cache.has(num)) {
+    drawToMainCanvas(cache.get(num));
+    updatePageInfo();
+    scrollToTopSmooth();
+    trimCache(); // ✅ enforce cache limit
+    return;
+  }
+
+  pdfDoc.getPage(num).then(page => {
+    const viewport = getViewport(page);
+
+    const tempCanvas = document.createElement('canvas');
+    const tempCtx = tempCanvas.getContext('2d');
+
+    tempCanvas.width = viewport.width;
+    tempCanvas.height = viewport.height;
+
+    page.render({
+      canvasContext: tempCtx,
+      viewport: viewport
+    }).promise.then(() => {
+      cache.set(num, tempCanvas);
+      drawToMainCanvas(tempCanvas);
+      updatePageInfo();
+      scrollToTopSmooth();
+      trimCache(); // ✅ enforce cache limit
+    });
+  });
+}
+
+function drawToMainCanvas(sourceCanvas) {
+  canvas.width = sourceCanvas.width;
+  canvas.height = sourceCanvas.height;
+  ctx.drawImage(sourceCanvas, 0, 0);
+}
+
+function preloadPages(start) {
+  for (let i = 1; i <= 5; i++) {
+    const nextPage = start + i;
+    if (nextPage > pdfDoc.numPages || cache.has(nextPage)) continue;
+
+    pdfDoc.getPage(nextPage).then(page => {
+      const viewport = getViewport(page);
+
+      const tempCanvas = document.createElement('canvas');
+      const tempCtx = tempCanvas.getContext('2d');
+
+      tempCanvas.width = viewport.width;
+      tempCanvas.height = viewport.height;
+
+      page.render({
+        canvasContext: tempCtx,
+        viewport: viewport
+      }).promise.then(() => {
+        cache.set(nextPage, tempCanvas);
+        trimCache(); // ✅ keep cache tight even during preload
+      });
+    });
+  }
+}
+
+// next page
+canvas.addEventListener('click', () => {
+  if (!pdfDoc) return;
+  if (pageNum < pdfDoc.numPages) {
+    pageNum++;
+    renderPage(pageNum);
+    preloadPages(pageNum);
+  }
+});
+
+// previous page
+canvas.addEventListener('contextmenu', (e) => {
+  e.preventDefault();
+  if (!pdfDoc) return;
+  if (pageNum > 1) {
+    pageNum--;
+    renderPage(pageNum);
+  }
+});
+
+// zoom (Ctrl + scroll)
+window.addEventListener('wheel', (e) => {
+  if (e.ctrlKey) {
+    e.preventDefault();
+
+    scale += e.deltaY * -0.001;
+    scale = Math.min(Math.max(0.5, scale), 3);
+
+    cache.clear();
+    renderPage(pageNum);
+    preloadPages(pageNum);
+  }
+});
+
+// jump to page
+window.addEventListener('keydown', (e) => {
+  if (!pdfDoc) return;
+
+  if (e.key.toLowerCase() === 'g') {
+    const input = prompt(`Go to page (1 - ${pdfDoc.numPages}):`);
+    const page = parseInt(input);
+
+    if (!isNaN(page) && page >= 1 && page <= pdfDoc.numPages) {
+      pageNum = page;
+      renderPage(pageNum);
+      preloadPages(pageNum);
+    }
+  }
+});
+</script>
+
+</body>
+</html>
