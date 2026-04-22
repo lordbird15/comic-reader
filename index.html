@@ -12,10 +12,17 @@
       height: 100vh;
       overflow-y: auto;
     }
+
     canvas {
       cursor: pointer;
       margin-top: 10px;
     }
+
+    #pdfContainer canvas {
+      display: block;
+      margin: 10px auto;
+    }
+
     #pageInfo {
       position: fixed;
       bottom: 10px;
@@ -27,11 +34,21 @@
       border-radius: 6px;
       font-size: 14px;
     }
+
+    #fileInput {
+      position: fixed;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      z-index: 10;
+    }
   </style>
 </head>
+
 <body>
 
 <input type="file" id="fileInput" accept="application/pdf">
+<div id="pdfContainer"></div>
 <canvas id="pdf"></canvas>
 <div id="pageInfo">No file loaded</div>
 
@@ -40,14 +57,17 @@
 let pdfDoc = null;
 let pageNum = 1;
 let scale = 1.5;
+let scrollMode = false;
 
 const cache = new Map();
 
 const canvas = document.getElementById('pdf');
 const ctx = canvas.getContext('2d');
+const container = document.getElementById('pdfContainer');
 const pageInfo = document.getElementById('pageInfo');
+const fileInput = document.getElementById('fileInput');
 
-document.getElementById('fileInput').addEventListener('change', function(e) {
+fileInput.addEventListener('change', function(e) {
   const file = e.target.files[0];
   if (!file) return;
 
@@ -59,6 +79,9 @@ document.getElementById('fileInput').addEventListener('change', function(e) {
       pdfDoc = pdf;
       pageNum = 1;
       cache.clear();
+
+      fileInput.style.display = 'none';
+
       renderPage(pageNum);
       preloadPages(pageNum);
     });
@@ -68,36 +91,13 @@ document.getElementById('fileInput').addEventListener('change', function(e) {
 
 function updatePageInfo() {
   if (!pdfDoc) return;
-  pageInfo.textContent = `Page ${pageNum} / ${pdfDoc.numPages}`;
+  pageInfo.textContent = scrollMode
+    ? `Scroll Mode (${pdfDoc.numPages} pages)`
+    : `Page ${pageNum} / ${pdfDoc.numPages}`;
 }
 
-// 🔥 CACHE LIMITER
-function trimCache() {
-  const allowed = new Set();
-
-  allowed.add(pageNum); // current
-
-  if (pageNum - 1 >= 1) {
-    allowed.add(pageNum - 1); // previous
-  }
-
-  for (let i = 1; i <= 5; i++) {
-    if (pageNum + i <= pdfDoc.numPages) {
-      allowed.add(pageNum + i); // next pages
-    }
-  }
-
-  for (const key of cache.keys()) {
-    if (!allowed.has(key)) {
-      cache.delete(key);
-    }
-  }
-}
-
-// 🔥 smart viewport (only double pages affected)
 function getViewport(page) {
   const baseViewport = page.getViewport({ scale: 1 });
-
   const isDoublePage = baseViewport.width > baseViewport.height * 1.3;
 
   if (!isDoublePage) {
@@ -110,25 +110,16 @@ function getViewport(page) {
   const scaleX = containerWidth / baseViewport.width;
   const scaleY = containerHeight / baseViewport.height;
 
-  const fittedScale = Math.min(scaleX, scaleY);
-
-  return page.getViewport({ scale: fittedScale });
-}
-
-// 🔥 smooth scroll to top
-function scrollToTopSmooth() {
-  window.scrollTo({
-    top: 0,
-    behavior: 'smooth'
-  });
+  return page.getViewport({ scale: Math.min(scaleX, scaleY) });
 }
 
 function renderPage(num) {
+  if (scrollMode) return;
+
   if (cache.has(num)) {
     drawToMainCanvas(cache.get(num));
     updatePageInfo();
-    scrollToTopSmooth();
-    trimCache(); // ✅ enforce cache limit
+    window.scrollTo({ top: 0, behavior: 'smooth' });
     return;
   }
 
@@ -141,23 +132,43 @@ function renderPage(num) {
     tempCanvas.width = viewport.width;
     tempCanvas.height = viewport.height;
 
-    page.render({
-      canvasContext: tempCtx,
-      viewport: viewport
-    }).promise.then(() => {
+    page.render({ canvasContext: tempCtx, viewport }).promise.then(() => {
       cache.set(num, tempCanvas);
       drawToMainCanvas(tempCanvas);
       updatePageInfo();
-      scrollToTopSmooth();
-      trimCache(); // ✅ enforce cache limit
+      window.scrollTo({ top: 0, behavior: 'smooth' });
     });
   });
 }
 
 function drawToMainCanvas(sourceCanvas) {
+  canvas.style.display = 'block';
+  container.innerHTML = '';
   canvas.width = sourceCanvas.width;
   canvas.height = sourceCanvas.height;
   ctx.drawImage(sourceCanvas, 0, 0);
+}
+
+function renderScrollMode() {
+  container.innerHTML = '';
+  canvas.style.display = 'none';
+
+  for (let i = 1; i <= pdfDoc.numPages; i++) {
+    const c = document.createElement('canvas');
+    container.appendChild(c);
+
+    pdfDoc.getPage(i).then(page => {
+      const viewport = getViewport(page);
+      const ctx = c.getContext('2d');
+
+      c.width = viewport.width;
+      c.height = viewport.height;
+
+      page.render({ canvasContext: ctx, viewport });
+    });
+  }
+
+  updatePageInfo();
 }
 
 function preloadPages(start) {
@@ -174,20 +185,15 @@ function preloadPages(start) {
       tempCanvas.width = viewport.width;
       tempCanvas.height = viewport.height;
 
-      page.render({
-        canvasContext: tempCtx,
-        viewport: viewport
-      }).promise.then(() => {
+      page.render({ canvasContext: tempCtx, viewport }).promise.then(() => {
         cache.set(nextPage, tempCanvas);
-        trimCache(); // ✅ keep cache tight even during preload
       });
     });
   }
 }
 
-// next page
 canvas.addEventListener('click', () => {
-  if (!pdfDoc) return;
+  if (!pdfDoc || scrollMode) return;
   if (pageNum < pdfDoc.numPages) {
     pageNum++;
     renderPage(pageNum);
@@ -195,35 +201,31 @@ canvas.addEventListener('click', () => {
   }
 });
 
-// previous page
 canvas.addEventListener('contextmenu', (e) => {
   e.preventDefault();
-  if (!pdfDoc) return;
+  if (!pdfDoc || scrollMode) return;
   if (pageNum > 1) {
     pageNum--;
     renderPage(pageNum);
   }
 });
 
-// zoom (Ctrl + scroll)
-window.addEventListener('wheel', (e) => {
-  if (e.ctrlKey) {
-    e.preventDefault();
-
-    scale += e.deltaY * -0.001;
-    scale = Math.min(Math.max(0.5, scale), 3);
-
-    cache.clear();
-    renderPage(pageNum);
-    preloadPages(pageNum);
-  }
-});
-
-// jump to page
 window.addEventListener('keydown', (e) => {
   if (!pdfDoc) return;
 
-  if (e.key.toLowerCase() === 'g') {
+  if (e.key.toLowerCase() === 's') {
+    scrollMode = !scrollMode;
+
+    if (scrollMode) {
+      renderScrollMode();
+    } else {
+      container.innerHTML = '';
+      canvas.style.display = 'block';
+      renderPage(pageNum);
+    }
+  }
+
+  if (!scrollMode && e.key.toLowerCase() === 'g') {
     const input = prompt(`Go to page (1 - ${pdfDoc.numPages}):`);
     const page = parseInt(input);
 
